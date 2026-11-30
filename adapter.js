@@ -78,6 +78,11 @@ class ScpiAnalyzerAdapter {
     if (this.profile.setupWaitMs) await new Promise((r) => setTimeout(r, this.profile.setupWaitMs));   // e.g. a mode switch
     if (this.profile.opc !== false) await this.client.query('*OPC?', 15_000);                     // setup done
     this.range = this.profile.range(this.idn.model);
+    if (this.profile.limits) {                       // the instrument's own range, where it can say
+      const lo = Number(await this.client.query(this.profile.limits.min).catch(() => NaN));
+      const hi = Number(await this.client.query(this.profile.limits.max).catch(() => NaN));
+      if (lo >= 0 && hi > lo) this.range = { minFrequencyHz: lo, maxFrequencyHz: hi };
+    }
     this.onWarnings?.(this.profile.tested ? [] : [{
       id: 'untested-profile', severity: 'info',
       message: `Using the ${this.profile.label} commands, which haven't been tried on a real ${this.idn.manufacturer} ${this.idn.model}. ` +

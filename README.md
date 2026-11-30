@@ -12,8 +12,15 @@ maker's own programming guide.
 | Rigol DSA800 (DSA815 / 832 / 875) | 5555 | no | Rigol DSA800 Programming Guide |
 | Rigol RSA3000 / RSA5000 | 5555 | no | Rigol RSA3000/RSA5000 Programming Guide |
 | Siglent SSA3000X, SSA3000X Plus / -R, SVA1000X | 5025 | no | Siglent PG0703X, PG0703P |
+| Keysight FieldFox (SA mode) | 5025 | no | Keysight FieldFox Programming Guide |
+| Keysight N9322C | as set on the unit | no | Keysight N9322C Programmer's Guide |
+| Rohde & Schwarz FPL1000 | 5025 | no | R&S FPL1000 User Manual |
+| Anritsu Field Master MS2090A | 9001 | no | Anritsu MS2090A Programming Manual |
 | OWON XSA1000 | as set on the unit | no | OWON XSA1000 Programming Guide |
 | Anything else | 5025 | no | Standard SCPI (SENSe / INITiate / TRACe) |
+
+Not yet: R&S FPC1000 and FPH (their manuals describe only VXI-11 over LAN, not a raw socket), and Keysight
+N9320B, X-Series and R&S FSH (no public programming guide found). They may still work through Standard SCPI.
 
 An untested family shows an info note in SoundBase. If the trace looks wrong, compare it with the instrument's own
 screen, and choose a command set by hand in the device settings if Auto picked the wrong one. Reports from people

@@ -14,8 +14,11 @@ const IDN = {
   siglent: 'Siglent Technologies,SSA3032X,SSA3XAAA000001,1.2.9.2',
   owon: 'OWON,XSA1036,1234567,V1.0',
   standard: 'Acme,SA1,0001,1.0',
+  fieldfox: 'Keysight Technologies,N9914B,MY00000001,A.10.17',
+  anritsu: 'Anritsu,MS2090A,1234567,2023.2.1',
 };
-const POINTS = { networksa: [2, 1024], 'rigol-dsa': [101, 3001], standard: [2, 40001] };
+const LIMITS = { fieldfox: [9e3, 6.5e9], anritsu: [9e3, 9e9] };
+const POINTS = { networksa: [2, 1024], 'rigol-dsa': [101, 3001], standard: [2, 40001], fieldfox: [2, 10001], anritsu: [10, 4001] };
 const FIXED = { siglent: 751, owon: 601 };
 
 export async function startFakeInstrument(kind) {
@@ -41,11 +44,14 @@ export async function startFakeInstrument(kind) {
     const [cmd, arg] = c.split(/\s+/);
     const out = (x) => s.write(`${x}\n`);
     if (cmd === '*IDN?') return out(IDN[kind]);
-    if (cmd === '*OPC?') return kind === 'owon' ? undefined : out('1');
+    if (cmd === '*OPC?') return kind === 'owon' ? undefined : out(kind === 'fieldfox' ? '+1' : '1');
+    if (LIMITS[kind] && /^FREQ:(STAR|STOP)\?$/.test(cmd) && /^(MIN|MAX)$/.test(arg ?? '')) return out(String(LIMITS[kind][arg === 'MIN' ? 0 : 1]));
     if (cmd === 'FREQ:STAR?') return out(kind === 'siglent' ? st.start.toExponential(6) : st.start.toFixed(0));
     if (cmd === 'FREQ:STOP?') return out(kind === 'siglent' ? st.stop.toExponential(6) : st.stop.toFixed(0));
     if (cmd === 'FREQ:STAR') st.start = Number(arg);
     else if (cmd === 'FREQ:STOP') st.stop = Number(arg);
+    else if (cmd === 'DISP:POIN' && kind === 'anritsu') st.points = Math.min(4001, Math.max(10, Number(arg)));
+    else if (cmd === 'DISP:POIN?' && kind === 'anritsu') return out(String(st.points));
     else if (cmd === 'SWE:POIN' && POINTS[kind]) st.points = Math.min(POINTS[kind][1], Math.max(POINTS[kind][0], Number(arg)));
     else if (cmd === 'SWE:POIN?' && POINTS[kind]) return out(String(st.points));
     else if (cmd === 'SWE:TIME?' && kind === 'standard') return out('0.25');
@@ -55,6 +61,10 @@ export async function startFakeInstrument(kind) {
       if (kind === 'rigol-dsa') {
         const body = trace().map((v) => v.toExponential(6)).join(', ');
         return s.write(`#9${String(body.length).padStart(9, '0')}${body}\n`);
+      }
+      if (kind === 'anritsu') {                       // always a # block, ASCII inside
+        const body = trace().join(',');
+        return s.write(`#${String(body.length).length}${body.length}${body}\n`);
       }
       if (kind === 'owon') return out(trace().map((v) => v.toFixed(3).padStart(7)).join(','));
       return out(trace().join(','));

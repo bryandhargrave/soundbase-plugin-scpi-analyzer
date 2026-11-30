@@ -32,6 +32,8 @@ for (const [kind, profile, points] of [
   ['siglent', 'siglent-ssa3000x', 751],
   ['owon', 'owon-xsa', 601],
   ['standard', 'standard', 401],
+  ['fieldfox', 'keysight-fieldfox', 401],
+  ['anritsu', 'anritsu-ms2090a', 401],
 ]) {
   test(`${kind}: picked as ${profile}, ${points} points, carrier in place`, async () => {
     const r = await sweepOnce(kind);
@@ -55,6 +57,11 @@ test('siglent: ASCII is set before the first trace (its old default was binary)'
   const r = await sweepOnce('siglent');
   const cmds = r.inst.state.commands;
   assert.ok(cmds.indexOf(':FORM:TRAC:DATA ASC') < cmds.findIndex((c) => c.startsWith(':TRAC:DATA?')));
+});
+
+test("fieldfox and anritsu: the range comes from the instrument's own MIN/MAX", async () => {
+  assert.equal((await sweepOnce('fieldfox')).opened.capabilities.maxFrequencyHz, 6.5e9);
+  assert.equal((await sweepOnce('anritsu')).opened.capabilities.maxFrequencyHz, 9e9);
 });
 
 test('owon: never asked *OPC?, which its guide does not list', async () => {

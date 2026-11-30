@@ -61,7 +61,7 @@
       "id": "addresses",
       "type": "textinput",
       "label": "Analyzer addresses",
-      "help": "Each analyzer's IP address, with :port when it isn't 5025, comma-separated. Rigol DSA800 and RSA use port 5555, e.g. 192.168.1.50:5555, 192.168.1.60",
+      "help": "Each analyzer's IP address, with :port when it isn't 5025, comma-separated. Rigol DSA800 and RSA use 5555, Anritsu MS2090A 9001, e.g. 192.168.1.50:5555, 192.168.1.60",
       "default": ""
     }
   ],
@@ -91,6 +91,10 @@
         { "id": "rigol-dsa800", "label": "Rigol DSA800" },
         { "id": "rigol-rsa", "label": "Rigol RSA3000 / RSA5000" },
         { "id": "siglent-ssa3000x", "label": "Siglent SSA3000X / Plus / -R, SVA1000X" },
+        { "id": "keysight-fieldfox", "label": "Keysight FieldFox (SA mode)" },
+        { "id": "keysight-n9322c", "label": "Keysight N9322C" },
+        { "id": "rs-fpl1000", "label": "Rohde & Schwarz FPL1000" },
+        { "id": "anritsu-ms2090a", "label": "Anritsu Field Master MS2090A" },
         { "id": "owon-xsa", "label": "OWON XSA1000" },
         { "id": "networksa", "label": "NetworkSA" },
         { "id": "standard", "label": "Standard SCPI" }
