@@ -1,388 +1,179 @@
-// Synthetic adapters — one per module — for the two products the manifest
-// declares. Replace this file (and, for anything with a wire protocol, a
-// driver/ beside it) to build a real plugin: main.js, the manifest shape and
-// the shell stay exactly as they are. A plugin that only does one of the two
-// things below simply does not export the other factory.
+// Any networked spectrum analyzer that speaks SCPI, as a live-scan device in SoundBase. The user types its
+// address; *IDN? picks a profile (driver/profiles.js) that says how that family sets its range, sweeps and
+// reports its trace.
 
-import { HttpError } from '@soundbase/plugin-shell';
+import { ScpiClient, parseTrace } from './driver/scpi-client.js';
+import { parseIdn, pickProfile } from './driver/profiles.js';
 
-// The products these adapters announce their devices as. Each MUST be one of
-// the `deviceTypeId`s declared in soundbase-plugin.json — the shell warns and
-// the host ignores a device naming a product the manifest never declared.
-// `npm run rename` keeps them in step; a test asserts they agree.
-export const PRODUCT = 'plugin:template/synthetic';
-export const IEM_PRODUCT = 'plugin:template/synthetic-iem';
+export const PRODUCT = 'plugin:scpi-analyzer/scpi-analyzer';
+export const DEFAULT_PORT = 5025;
+const PROBE_CACHE_MS = 15_000;
 
-// ---------------------------------------------------------------------------
-// SpectrumAnalyzer: a synthetic spectrum
-// ---------------------------------------------------------------------------
-
-const MIN_FREQUENCY_HZ = 100_000;
-const MAX_FREQUENCY_HZ = 6_000_000_000;
-const RBW_HZ = [1_000, 3_000, 10_000, 30_000, 100_000, 300_000, 1_000_000];
-const DEFAULT_START_HZ = 470_000_000;
-const DEFAULT_STOP_HZ = 616_000_000;
-const DEFAULT_POINT_DIVISOR = 450;
-const MAX_POINTS = 2000;
-const SWEEP_INTERVAL_MS = 50;
-
-const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-const round1 = (v) => Math.round(v * 10) / 10;
 const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
-// a gaussian "signal" bump, height in dB above the noise floor
-const bump = (f, center, width, height) =>
-  height * Math.exp(-(((f - center) / width) ** 2));
 
-const nearestRbw = (hz) =>
-  RBW_HZ.reduce((best, candidate) =>
-    Math.abs(candidate - hz) < Math.abs(best - hz) ? candidate : best
-  );
+/** "10.0.0.5, 10.0.0.6:5555" -> [{host, port}] */
+export function parseAddresses(raw) {
+  return String(raw ?? '').split(',').map((s) => s.trim()).filter(Boolean).map((entry) => {
+    const m = /^\[?([^\]]+?)\]?(?::(\d+))?$/.exec(entry);
+    return { host: m[1], port: Number(m[2]) || DEFAULT_PORT };
+  });
+}
 
-class SyntheticAnalyzerAdapter {
-  constructor(device, pluginConfig = {}) {
-    this.device = device;
-    this.sweepIntervalMs = isNum(pluginConfig.sweepIntervalMs)
-      ? pluginConfig.sweepIntervalMs
-      : SWEEP_INTERVAL_MS;
-    this.config = {
-      startHz: DEFAULT_START_HZ,
-      stopHz: DEFAULT_STOP_HZ,
-      pointCount: DEFAULT_POINT_DIVISOR + 1,
-      rbwHz: undefined,
+const probes = new Map();   // "host:port" -> { at, identity|null }
+
+/** Connect, ask *IDN?, close. Quiet and never throws: an address with nothing on it is a normal result. */
+export async function probe({ host, port }) {
+  const key = `${host}:${port}`;
+  const hit = probes.get(key);
+  if (hit && Date.now() - hit.at < PROBE_CACHE_MS) return hit.identity;
+  const c = new ScpiClient({ host, port });
+  let identity = null;
+  try {
+    await c.connect();
+    identity = parseIdn(await c.query('*IDN?', 2_000));
+    if (!identity.manufacturer) identity = null;
+  } catch { identity = null; } finally { c.close(); }
+  probes.set(key, { at: Date.now(), identity });
+  return identity;
+}
+
+/** The analyzers at the addresses in the plugin settings. Probes are cached, so asking every second is cheap. */
+export async function discoverDevices(pluginConfig = {}) {
+  const found = await Promise.all(parseAddresses(pluginConfig.addresses).map(async ({ host, port }) => {
+    const idn = await probe({ host, port });
+    if (!idn) return null;
+    return {
+      id: `scpi:${host}:${port}`,
+      name: `${idn.manufacturer} ${idn.model} (${host})`,
+      product: PRODUCT,
+      transport: { kind: 'network', host, port },
     };
-    this.sweepCount = 0;
-    this.timer = null;
+  }));
+  return found.filter(Boolean);
+}
+
+export function createSpectrumAnalyzerAdapter(device) {
+  return new ScpiAnalyzerAdapter(device);
+}
+
+class ScpiAnalyzerAdapter {
+  constructor(device) {
+    Object.assign(this, addressOf(device));
+    this.forced = device.config?.profile;
+    this.client = null;
+    this.profile = null;
+    this.effective = null;
+    this.sweeping = false;
     this.onFatal = null;
+    this.onWarnings = null;
   }
 
   async open() {
+    this.client = new ScpiClient({ host: this.host, port: this.port });
+    this.client.onFatal = (err) => this.onFatal?.(err);
+    await this.client.connect();
+    this.idn = parseIdn(await this.client.query('*IDN?'));
+    this.profile = pickProfile(this.idn, this.forced);
+    for (const cmd of this.profile.setup) this.client.send(cmd);
+    if (this.profile.setupWaitMs) await new Promise((r) => setTimeout(r, this.profile.setupWaitMs));   // e.g. a mode switch
+    if (this.profile.opc !== false) await this.client.query('*OPC?', 15_000);                     // setup done
+    this.range = this.profile.range(this.idn.model);
+    this.onWarnings?.(this.profile.tested ? [] : [{
+      id: 'untested-profile', severity: 'info',
+      message: `Using the ${this.profile.label} commands, which haven't been tried on a real ${this.idn.manufacturer} ${this.idn.model}. ` +
+        'If the trace looks wrong, compare it with the instrument\'s own screen.',
+    }]);
     return {
-      capabilities: {
-        minFrequencyHz: MIN_FREQUENCY_HZ,
-        maxFrequencyHz: MAX_FREQUENCY_HZ,
-        rbwHz: [...RBW_HZ],
-      },
-      identity: { model: 'Synthetic', firmware: '0.1.0' },
+      capabilities: { ...this.range },
+      identity: { manufacturer: this.idn.manufacturer, model: this.idn.model, firmware: this.idn.firmware },
     };
   }
 
+  /** Clamp, apply, then report what the instrument says it settled on. */
   async applyConfig(cfg = {}) {
-    const startHz = clamp(
-      isNum(cfg.startHz) ? cfg.startHz : this.config.startHz,
-      MIN_FREQUENCY_HZ,
-      MAX_FREQUENCY_HZ
-    );
-    const stopHz = clamp(
-      isNum(cfg.stopHz) ? cfg.stopHz : this.config.stopHz,
-      startHz + 1,
-      MAX_FREQUENCY_HZ
-    );
-    const span = Math.max(1, stopHz - startHz);
+    const p = this.profile, prev = this.effective ?? {};
+    const clamp = (v) => Math.min(this.range.maxFrequencyHz, Math.max(this.range.minFrequencyHz, v));
+    let start = clamp(isNum(cfg.startHz) ? cfg.startHz : (prev.startHz ?? 470e6));
+    let stop = clamp(isNum(cfg.stopHz) ? cfg.stopHz : (prev.stopHz ?? 616e6));
+    if (stop <= start) stop = Math.min(this.range.maxFrequencyHz, start + 1e6);
+    if (stop <= start) start = stop - 1e6;
+    this.client.send(p.setStart(start));
+    this.client.send(p.setStop(stop));
+
     let pointCount;
-    if (isNum(cfg.pointCount)) {
-      pointCount = Math.round(cfg.pointCount);
-    } else {
-      const step =
-        isNum(cfg.stepHz) && cfg.stepHz > 0
-          ? cfg.stepHz
-          : span / DEFAULT_POINT_DIVISOR;
-      pointCount = Math.round(span / step) + 1;
+    if (p.points.set) {
+      let want = isNum(cfg.pointCount) ? cfg.pointCount
+        : isNum(cfg.stepHz) && cfg.stepHz > 0 ? Math.floor((stop - start) / cfg.stepHz) + 1 : (prev.pointCount ?? 1001);
+      want = Math.min(p.points.max, Math.max(p.points.min, Math.round(want)));
+      this.client.send(p.points.set(want));
+      pointCount = Number(await this.client.query(p.points.query));
+    } else if (p.points.fixed) {
+      pointCount = p.points.fixed;
     }
-    this.config = {
-      startHz,
-      stopHz,
-      pointCount: clamp(pointCount, 2, MAX_POINTS),
-      rbwHz: isNum(cfg.rbwHz) ? nearestRbw(cfg.rbwHz) : undefined,
+    const effective = {
+      startHz: Number(await this.client.query(p.queryStart)),
+      stopHz: Number(await this.client.query(p.queryStop)),
+      pointCount,
     };
-    return { ...this.config };
+    if (p.sweepTime) {
+      const t = Number(await this.client.query(p.sweepTime.query).catch(() => NaN));
+      if (t > 0) effective.resolved = { sweepTimeMs: Math.round(p.sweepTime.unit === 's' ? t * 1000 : t) };
+    }
+    if (!effective.pointCount) effective.pointCount = (await this.#read(effective)).length;   // learn it from a trace
+    if (!effective.pointCount) throw new Error(`${this.idn.model} returned an empty trace`);
+    this.effective = effective;
+    return effective;
+  }
+
+  async #read(eff = this.effective) {
+    const p = this.profile;
+    const wait = 5 * (eff?.resolved?.sweepTimeMs ?? 4_000) + 5_000;
+    if (p.sweep === 'single') await this.client.query(p.sweepCmd, wait);
+    else await new Promise((r) => setTimeout(r, Math.min(2_000, eff?.resolved?.sweepTimeMs ?? 500)));
+    return parseTrace(await this.client.ask(p.trace.query, wait), p.trace.format);
   }
 
   async startSweep(onTrace) {
-    if (this.timer) return;
-    this.timer = setInterval(
-      () => onTrace(this.buildTrace()),
-      this.sweepIntervalMs
-    );
-    this.timer.unref?.();
+    if (this.sweeping) return;
+    this.sweeping = true;
+    (async () => {
+      let off = false;
+      while (this.sweeping) {
+        try {
+          const dbm = await this.#read();
+          if (!this.sweeping) return;
+          if (dbm.length === this.effective.pointCount && dbm.every(Number.isFinite)) {
+            if (off) { off = false; this.onWarnings?.([]); }
+            onTrace(dbm);
+          } else if (!off) {
+            off = true;
+            this.onWarnings?.([{ id: 'trace-shape', severity: 'warning',
+              message: `${this.idn.model} sent ${dbm.length} points where ${this.effective.pointCount} were expected; those sweeps are skipped. Re-apply the range to resync.` }]);
+          }
+        } catch (err) {
+          if (this.sweeping) this.onFatal?.(err);
+          return;
+        }
+      }
+    })();
   }
 
-  async stopSweep() {
-    if (!this.timer) return;
-    clearInterval(this.timer);
-    this.timer = null;
-  }
+  async stopSweep() { this.sweeping = false; }
 
   async close() {
-    await this.stopSweep();
-  }
-
-  buildTrace() {
-    const { startHz, stopHz, pointCount } = this.config;
-    const span = Math.max(1, stopHz - startHz);
-    const amps = new Array(pointCount);
-    const peakA = startHz + span * 0.33;
-    const peakB = startHz + span * 0.66;
-    const transient = startHz + span * 0.5;
-    this.sweepCount += 1;
-    // a transient on roughly one sweep in seven — this is why max-hold has to
-    // accumulate every sweep, not just the ones a client happens to poll
-    const withTransient = this.sweepCount % 7 === 0;
-    for (let i = 0; i < pointCount; i += 1) {
-      const f = startHz + (i * (stopHz - startHz)) / (pointCount - 1);
-      let amp = -100 + (Math.random() * 4 - 2);
-      amp += bump(f, peakA, span * 0.01, 45);
-      amp += bump(f, peakB, span * 0.006, 30);
-      if (withTransient) amp += bump(f, transient, span * 0.003, 50);
-      amps[i] = round1(amp);
-    }
-    return amps;
+    this.sweeping = false;
+    this.client?.close();
+    this.client = null;
   }
 }
 
-export function createSpectrumAnalyzerAdapter(device, pluginConfig) {
-  return new SyntheticAnalyzerAdapter(device, pluginConfig);
-}
-
-// ---------------------------------------------------------------------------
-// ChannelMonitoring + PropertyControl: a synthetic stereo IEM transmitter
-// ---------------------------------------------------------------------------
-//
-// Two stereo channels, each with a bodypack receiver paired to it. Audio
-// meters move on a slow sine so the bars visibly breathe; the packs drain
-// their batteries and wobble their RF. Every property the layout shows is
-// writable through `setProperty`, and the new value comes back as state —
-// which is the whole PropertyControl idea: the device is the truth.
-
-const IEM_CHANNEL_COUNT = 2;
-const IEM_MIN_MHZ = 470;
-const IEM_MAX_MHZ = 608;
-const IEM_STEP_MHZ = 0.025;
-const IEM_NAME_MAX = 8; // mirrors the manifest's channelName.maxLength
-const TX_POWER_MW = [10, 50, 100];
-// The shell coalesces `meters` to one patch per 50 ms tick, so reporting any
-// faster than that is wasted work; a real device reports at whatever rate it
-// has and lets the shell do the coalescing.
-const METER_INTERVAL_MS = 50;
-const PACK_INTERVAL_MS = 1_000;
-
-const quantize = (v, step) => Math.round(v / step) * step;
-const round3 = (v) => Math.round(v * 1000) / 1000;
-const nearestTxPower = (mw) =>
-  TX_POWER_MW.reduce((best, candidate) =>
-    Math.abs(candidate - mw) < Math.abs(best - mw) ? candidate : best
-  );
-
-class SyntheticIemAdapter {
-  constructor(device) {
-    this.device = device;
-    this.channels = {
-      1: {
-        channelName: 'VOX L',
-        frequency: 518.1,
-        txPower: 50,
-        mute: false,
-        rfState: true,
-      },
-      2: {
-        channelName: 'VOX R',
-        frequency: 542.35,
-        txPower: 50,
-        mute: false,
-        rfState: true,
-      },
-    };
-    this.packs = {
-      'pack:1': {
-        id: 'pack:1',
-        name: 'Pack 1',
-        channel: 1,
-        battery: { percent: 92, lifetimeInMinutes: 410 },
-        meters: { rf1: -55, lqi: 96 },
-      },
-      'pack:2': {
-        id: 'pack:2',
-        name: 'Pack 2',
-        channel: 2,
-        battery: { percent: 61, lifetimeInMinutes: 230 },
-        meters: { rf1: -63, lqi: 88 },
-      },
-    };
-    this.phase = 0;
-    this.meterTimer = null;
-    this.packTimer = null;
-    // assigned by the shell before open()
-    this.onState = null;
-    this.onWarnings = null;
-    this.onFatal = null;
+function addressOf(device) {
+  const c = device.config ?? {};
+  if (c.host) {
+    const [{ host, port }] = parseAddresses(c.host);
+    return { host, port: /:\d+$/.test(c.host) ? port : Number(c.port) || port };   // a port typed with the address wins
   }
-
-  async open() {
-    // the complete state first, so SoundBase renders a full card at once
-    for (const key of [
-      'channelName',
-      'frequency',
-      'txPower',
-      'mute',
-      'rfState',
-    ])
-      this.emitChannelKey(key);
-    this.onState?.('receivers', {
-      added: Object.values(this.packs).map((pack) => ({ ...pack })),
-      updated: [],
-      removed: [],
-    });
-    // an extension key: which pack each channel feeds, something SoundBase
-    // has no core key for. Declared in the manifest's stateKeys.
-    this.onState?.('x.template.packLink', {
-      channels: { 1: 'pack:1', 2: 'pack:2' },
-    });
-    this.meterTimer = setInterval(() => this.tickMeters(), METER_INTERVAL_MS);
-    this.meterTimer.unref?.();
-    this.packTimer = setInterval(() => this.tickPacks(), PACK_INTERVAL_MS);
-    this.packTimer.unref?.();
-    return {
-      channelCount: IEM_CHANNEL_COUNT,
-      properties: this.properties(),
-      identity: { model: 'Synthetic IEM', firmware: '0.1.0' },
-    };
-  }
-
-  async close() {
-    clearInterval(this.meterTimer);
-    clearInterval(this.packTimer);
-    this.meterTimer = null;
-    this.packTimer = null;
-  }
-
-  /** PropertyControl descriptors, in SoundBase's PropertyDescriptor shape. */
-  properties() {
-    const channel = (id, value) => ({
-      id,
-      scope: 'channel',
-      access: 'readWrite',
-      stateBinding: { key: id },
-      value,
-    });
-    return [
-      channel('txPower', { type: 'enum', options: TX_POWER_MW, unit: 'mW' }),
-      channel('mute', { type: 'boolean' }),
-      channel('frequency', {
-        type: 'number',
-        min: IEM_MIN_MHZ,
-        max: IEM_MAX_MHZ,
-        step: IEM_STEP_MHZ,
-        unit: 'MHz',
-      }),
-      channel('channelName', { type: 'string', maxLength: IEM_NAME_MAX }),
-    ];
-  }
-
-  /** `{ requestId, propertyId, channelIndex?, entityId?, value }` → applied, then reported. */
-  async setProperty({ propertyId, channelIndex, value }) {
-    const ch = this.channels[channelIndex];
-    if (!ch) {
-      throw new HttpError(
-        400,
-        'unknown_channel',
-        `${propertyId} is per channel; channelIndex must be 1..${IEM_CHANNEL_COUNT}`
-      );
-    }
-    switch (propertyId) {
-      case 'txPower':
-        if (!isNum(value)) throw badValue(propertyId, 'a number in mW');
-        ch.txPower = nearestTxPower(value);
-        break;
-      case 'mute':
-        ch.mute = Boolean(value);
-        break;
-      case 'frequency':
-        if (!isNum(value)) throw badValue(propertyId, 'a number in MHz');
-        // clamp and quantize, then echo: the card shows what the device did
-        ch.frequency = round3(
-          quantize(clamp(value, IEM_MIN_MHZ, IEM_MAX_MHZ), IEM_STEP_MHZ)
-        );
-        break;
-      case 'channelName':
-        if (typeof value !== 'string') throw badValue(propertyId, 'a string');
-        ch.channelName = value.trim().toUpperCase().slice(0, IEM_NAME_MAX);
-        break;
-      default:
-        throw new HttpError(
-          400,
-          'unknown_property',
-          `No property ${propertyId} on ${IEM_PRODUCT}`
-        );
-    }
-    this.emitChannelKey(propertyId, channelIndex);
-  }
-
-  emitChannelKey(key, only) {
-    const channels = {};
-    for (const [n, ch] of Object.entries(this.channels)) {
-      if (only === undefined || Number(n) === only) channels[n] = ch[key];
-    }
-    this.onState?.(key, { channels });
-  }
-
-  tickMeters() {
-    this.phase += 0.12;
-    const channels = {};
-    for (const [n, ch] of Object.entries(this.channels)) {
-      const swing = 14 * Math.sin(this.phase + Number(n));
-      const af = ch.mute ? -90 : round1(-24 + swing);
-      channels[n] = { af, afR: round1(af - 2.5), txOn: ch.rfState };
-    }
-    this.onState?.('meters', { timestamp: Date.now(), channels });
-  }
-
-  tickPacks() {
-    const updated = [];
-    for (const pack of Object.values(this.packs)) {
-      pack.battery.percent = Math.max(0, pack.battery.percent - 1);
-      pack.battery.lifetimeInMinutes = Math.max(
-        0,
-        pack.battery.lifetimeInMinutes - 4
-      );
-      pack.meters.rf1 = round1(pack.meters.rf1 + (Math.random() * 4 - 2));
-      pack.meters.lqi = clamp(
-        Math.round(pack.meters.lqi + (Math.random() * 6 - 3)),
-        0,
-        100
-      );
-      updated.push({
-        id: pack.id,
-        changes: { battery: { ...pack.battery }, meters: { ...pack.meters } },
-      });
-    }
-    this.onState?.('receivers', { added: [], updated, removed: [] });
-  }
-}
-
-const badValue = (propertyId, expected) =>
-  new HttpError(400, 'bad_value', `${propertyId} expects ${expected}`);
-
-export function createMonitoringAdapter(device, pluginConfig) {
-  return new SyntheticIemAdapter(device, pluginConfig);
-}
-
-// ---------------------------------------------------------------------------
-// discovery
-// ---------------------------------------------------------------------------
-
-// one fixed device per product, so the discovery path is exercised end to end
-export async function discoverDevices() {
-  return [
-    {
-      id: 'synthetic:1',
-      name: 'Synthetic Analyzer',
-      product: PRODUCT,
-      transport: { kind: 'synthetic' },
-    },
-    {
-      id: 'synthetic-iem:1',
-      name: 'Synthetic IEM',
-      product: IEM_PRODUCT,
-      transport: { kind: 'synthetic' },
-    },
-  ];
+  const m = /^scpi:(.+):(\d+)$/.exec(device.id ?? '');
+  if (m) return { host: m[1], port: Number(m[2]) };
+  throw new Error(`device ${device.id} has no address: set the analyzer's address in its settings`);
 }
