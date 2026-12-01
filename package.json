@@ -1,6 +1,6 @@
 {
   "name": "soundbase-plugin-scpi-analyzer",
-  "version": "0.1.13",
+  "version": "0.2.0",
   "description": "SoundBase plugin: SCPI Spectrum Analyzer.",
   "license": "BUSL-1.1",
   "type": "module",
